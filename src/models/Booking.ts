@@ -1,5 +1,6 @@
 import { Schema, model, type InferSchemaType } from 'mongoose';
 import { randomBytes } from 'node:crypto';
+import { sendPassEmail } from '../config/email.js';
 import { PASS_TIERS } from '../config/passes.js';
 
 export const FOCUS_AREAS = ['Relationships', 'Career & Life', 'Inner Peace', 'General'] as const;
@@ -15,6 +16,8 @@ const bookingSchema = new Schema(
     bookingCode: { type: String, required: true, unique: true, default: newBookingCode },
     fullName: { type: String, required: true, trim: true, maxlength: 100 },
     phone: { type: String, required: true, match: /^\+91[6-9]\d{9}$/ },
+    email: { type: String, required: true, lowercase: true, trim: true, maxlength: 254, index: true },
+    emailVerified: { type: Boolean, default: false },
     focusArea: { type: String, enum: FOCUS_AREAS, default: 'General' },
     passTier: { type: String, enum: PASS_TIERS, required: true },
     passName: { type: String, required: true },
@@ -28,7 +31,11 @@ const bookingSchema = new Schema(
     razorpaySignature: String,
     paymentMethod: String,
     paidAt: Date,
+    // Set only on the switch to paid (see markPaid): an unpaid booking has no scannable pass.
+    qrToken: { type: String, unique: true, sparse: true },
     checkedIn: { type: Boolean, default: false },
+    checkedInAt: { type: Date, default: null },
+    checkedInBy: String, // admin email
   },
   { timestamps: true },
 );
@@ -36,18 +43,25 @@ const bookingSchema = new Schema(
 export type BookingDoc = InferSchemaType<typeof bookingSchema>;
 export const Booking = model('Booking', bookingSchema);
 
-// Shared by /verify-payment and the webhook. The amount sits in the filter, so a mismatched
-// payment can never flip a booking to paid; the status filter keeps the first paidAt.
+// Every route to "paid" goes through here: /verify-payment, the webhook and the organizer's manual mark-paid.
+// The status filter means only the first caller flips the booking, so the QR token is minted and the pass
+// emailed exactly once. The email is fire-and-forget: a mail outage never fails a payment.
+export async function markPaid(filter: Record<string, unknown>, fields: Record<string, string | undefined>) {
+  const booking = await Booking.findOneAndUpdate(
+    { ...filter, paymentStatus: { $in: ['pending', 'failed'] } },
+    { $set: { ...fields, paymentStatus: 'paid', paidAt: new Date(), qrToken: randomBytes(16).toString('hex') } },
+    { returnDocument: 'after' },
+  );
+  if (booking) sendPassEmail(booking).catch((err) => console.error(`Pass email failed for ${booking.bookingCode}:`, err));
+  return booking;
+}
+
+// The amount sits in the filter, so a mismatched Razorpay payment can never flip a booking to paid.
 export const markBookingPaid = (
   razorpayOrderId: string,
   amountPaise: number,
   fields: { razorpayPaymentId: string; paymentMethod?: string; razorpaySignature?: string },
-) =>
-  Booking.findOneAndUpdate(
-    { razorpayOrderId, totalAmountInr: amountPaise / 100, paymentStatus: { $in: ['pending', 'failed'] } },
-    { $set: { ...fields, paymentStatus: 'paid', paidAt: new Date() } },
-    { returnDocument: 'after' },
-  );
+) => markPaid({ razorpayOrderId, totalAmountInr: amountPaise / 100 }, fields);
 
 const CHECKOUT_HOLD_MINUTES = 15;
 

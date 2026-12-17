@@ -7,23 +7,37 @@ import { razorpayWebhook } from './controllers/webhookController.js';
 import { seedPassTiers } from './models/PassTier.js';
 import bookingRoutes from './routes/bookingRoutes.js';
 import adminRoutes from './routes/adminRoutes.js';
+import adminAuthRoutes from './routes/adminAuthRoutes.js';
+import attendeeRoutes from './routes/attendeeRoutes.js';
 
-const REQUIRED_ENV = ['MONGODB_URI', 'FRONTEND_URL', 'RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET', 'ADMIN_API_KEY'];
+const REQUIRED_ENV = ['MONGODB_URI', 'FRONTEND_URL', 'RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET', 'JWT_SECRET'];
+// In development, OTPs are logged to the console, so email can stay unconfigured.
+if (process.env.NODE_ENV !== 'development') REQUIRED_ENV.push('RESEND_API_KEY', 'EMAIL_FROM');
 const missing = REQUIRED_ENV.filter((k) => !process.env[k]);
 if (missing.length) {
   console.error(`Missing env vars: ${missing.join(', ')} (see .env.example)`);
   process.exit(1);
 }
+if (process.env.JWT_SECRET!.length < 32) {
+  console.error('JWT_SECRET must be at least 32 characters (e.g. node -e "console.log(crypto.randomBytes(48).toString(\'base64url\'))")');
+  process.exit(1);
+}
 
 const app = express();
 app.disable('x-powered-by');
-app.use(cors({ origin: process.env.FRONTEND_URL!.split(',').map((s) => s.trim()) }));
+// Behind a load balancer (Render, Railway, nginx...) set TRUST_PROXY to its hop count, usually 1, so rate
+// limits see the client IP rather than the balancer's.
+const trustProxy = process.env.TRUST_PROXY;
+if (trustProxy) app.set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy);
+app.use(cors({ origin: process.env.FRONTEND_URL!.split(',').map((s) => s.trim()), credentials: true }));
 
 // Must come before express.json(): the HMAC is computed over the exact raw bytes.
 app.post('/api/webhooks/razorpay', express.raw({ type: 'application/json' }), razorpayWebhook);
 
 app.use(express.json({ limit: '20kb' }));
 app.use('/api', bookingRoutes);
+app.use('/api/attendee', attendeeRoutes);
+app.use('/api/admin/auth', adminAuthRoutes); // before adminRoutes, which requires a session
 app.use('/api/admin', adminRoutes);
 app.use((_req, res) => {
   res.status(404).json({ error: 'Not found' });
